@@ -16,7 +16,7 @@ from config import (
 )
 
 logger = logging.getLogger(__name__)
-DATA_DIR = os.getenv("DATA_DIR", ".").strip() or "."
+DATA_DIR = os.getenv("DATA_DIR", "/data").strip() or "/data"
 os.makedirs(DATA_DIR, exist_ok=True)
 DATA_FILE = os.path.join(DATA_DIR, "bot_data.json")
 _IO_LOCK = asyncio.Lock()
