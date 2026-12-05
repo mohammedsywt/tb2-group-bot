@@ -2,6 +2,7 @@ import asyncio
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
 import logging
+import random
 import re
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,7 @@ from telegram.ext import (
 )
 
 from config import (
+    AZKAR_LIST,
     BOT_TOKEN,
     FLOOD_MAX_MESSAGES,
     FLOOD_MUTE_MINUTES,
@@ -36,8 +38,10 @@ from config import (
     OPEN_HOUR,
     OPEN_MINUTE,
     OWNER_ID,
+    PRAYER_REMINDER_MINUTES,
     TIMEZONE,
     WARN_MUTE_HOURS,
+    ZIKR_INTERVAL_MINUTES,
 )
 from storage import default_chat_settings, load_data, save_data_async
 
@@ -56,6 +60,17 @@ FLOOD_TRACKER: dict[str, deque[tuple[float, str]]] = defaultdict(deque)
 # كاش مؤقت لصلاحيات المشرفين لتسريع فحص الرسائل: { (chat_id, user_id): (is_priv, expire_ts) }
 ADMIN_CACHE: dict[tuple[int, int], tuple[bool, float]] = {}
 ADMIN_CACHE_TTL_SECONDS = 180.0
+
+# كاش يومي لمواقيت الصلاة: ("YYYY-MM-DD", {"Fajr": "05:12", ...})
+PRAYER_CACHE: tuple[str, dict[str, str]] | None = None
+
+PRAYER_NAMES_AR = {
+    "Fajr": "الفجر",
+    "Dhuhr": "الظهر",
+    "Asr": "العصر",
+    "Maghrib": "المغرب",
+    "Isha": "العشاء",
+}
 
 # تعبير نمطي لاكتشاف جميع أنواع الروابط
 URL_REGEX = re.compile(
@@ -492,7 +507,7 @@ async def maintenance_tick(context: ContextTypes.DEFAULT_TYPE):
     FLOOD_TRACKER.pop(f_key, None)
 
 
-# --- خدمات الطقس وأوقات الصلاة والإحصائيات ---
+# --- خدمات الطقس وأوقات الصلاة والأذكار والإحصائيات ---
 async def fetch_homs_weather_text() -> str:
   url = (
       f"https://api.open-meteo.com/v1/forecast?"
@@ -552,6 +567,119 @@ async def cmd_prayer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(msg, parse_mode=ParseMode.MARKDOWN)
   except Exception:
     await update.message.reply_text("تعذر جلب أوقات الصلاة حالياً.")
+
+
+async def get_today_prayer_timings(today_str: str) -> dict[str, str]:
+  global PRAYER_CACHE
+  if PRAYER_CACHE and PRAYER_CACHE[0] == today_str:
+    return PRAYER_CACHE[1]
+
+  async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+    resp = await client.get(
+        "https://api.aladhan.com/v1/timingsByCity",
+        params={"city": HOMS_CITY, "country": HOMS_COUNTRY, "method": 4},
+    )
+  resp.raise_for_status()
+  raw_timings = resp.json()["data"]["timings"]
+  cleaned = {
+      k: str(raw_timings[k]).split()[0][:5]
+      for k in PRAYER_NAMES_AR
+      if k in raw_timings
+  }
+  PRAYER_CACHE = (today_str, cleaned)
+  return cleaned
+
+
+async def check_prayer_alerts(context: ContextTypes.DEFAULT_TYPE):
+  if not DATA.get("managed_chats"):
+    return
+
+  now = datetime.now(TZ)
+  today_str = now.strftime("%Y-%m-%d")
+  current_hhmm = now.strftime("%H:%M")
+  reminder_hhmm = (now + timedelta(minutes=PRAYER_REMINDER_MINUTES)).strftime(
+      "%H:%M"
+  )
+
+  try:
+    timings = await get_today_prayer_timings(today_str)
+  except Exception as e:
+    logger.warning(f"تعذر جلب مواقيت الصلاة للتنبيه التلقائي: {e}")
+    return
+
+  alert_type = None
+  matched_prayer = None
+  for prayer_key, prayer_time in timings.items():
+    if PRAYER_REMINDER_MINUTES > 0 and prayer_time == reminder_hhmm:
+      alert_type = "pre"
+      matched_prayer = prayer_key
+      break
+    if prayer_time == current_hhmm:
+      alert_type = "adhan"
+      matched_prayer = prayer_key
+      break
+
+  if not matched_prayer or not alert_type:
+    return
+
+  alert_tag = f"{today_str}:{matched_prayer}:{alert_type}"
+  if DATA.get("last_prayer_alert") == alert_tag:
+    return
+
+  prayer_ar = PRAYER_NAMES_AR[matched_prayer]
+  prayer_hhmm = timings[matched_prayer]
+
+  if alert_type == "pre":
+    alert_text = (
+        f"⏳ تبقى **{PRAYER_REMINDER_MINUTES}** دقائق على أذان **{prayer_ar}** "
+        f"في **حمص** ({prayer_hhmm}).\n"
+        f"_«حَافِظُوا عَلَى الصَّلَوَاتِ وَالصَّلَاةِ الْوُسْطَىٰ»_"
+    )
+  else:
+    alert_text = (
+        f"🕌 حان الآن موعد أذان **{prayer_ar}** حسب التوقيت المحلي لمدينة **حمص** ({prayer_hhmm}).\n"
+        f"_«أَلَا بِذِكْرِ اللَّهِ تَطْمَئِنُّ الْقُلُوبُ»_"
+    )
+
+  sent_any = False
+  for chat_id in list(DATA["managed_chats"]):
+    cfg = get_chat_cfg(chat_id)
+    if not cfg.get("prayer_alerts_enabled", True):
+      continue
+    try:
+      await context.bot.send_message(
+          chat_id=chat_id,
+          text=alert_text,
+          parse_mode=ParseMode.MARKDOWN,
+      )
+      sent_any = True
+    except Exception as e:
+      logger.error(f"فشل إرسال تنبيه صلاة {prayer_ar} للمجموعة {chat_id}: {e}")
+
+  if sent_any:
+    DATA["last_prayer_alert"] = alert_tag
+    await save_data_async(DATA)
+
+
+async def send_periodic_zikr(context: ContextTypes.DEFAULT_TYPE):
+  if not DATA.get("managed_chats") or not AZKAR_LIST:
+    return
+
+  zikr_text = f"🌿 {random.choice(AZKAR_LIST)}"
+  for chat_id in list(DATA["managed_chats"]):
+    cfg = get_chat_cfg(chat_id)
+    if cfg.get("is_closed_by_schedule", False):
+      continue
+    if not cfg.get("zikr_enabled", True):
+      continue
+    try:
+      await context.bot.send_message(
+          chat_id=chat_id,
+          text=zikr_text,
+          disable_notification=True,
+      )
+    except Exception as e:
+      logger.error(f"فشل إرسال الذكر الدوري للمجموعة {chat_id}: {e}")
 
 
 def build_stats_text(chat_id: int | None = None) -> str:
@@ -1090,9 +1218,14 @@ async def monitor_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"خطأ في تصفير الإنذارات: {e}")
           return
 
-  # 2) الطقس في حمص (متاح للجميع)
+  # 2) الطقس في حمص والأذكار (متاح للجميع)
   if text in ["طقس", "جو", "الطقس", "الجو"]:
     await send_homs_weather(update, context)
+    return
+
+  if norm_text in ["ذكر", "اذكار", "أذكار"]:
+    if AZKAR_LIST:
+      await update.message.reply_text(f"🌿 {random.choice(AZKAR_LIST)}")
     return
 
   # 3) فحص مخالفات الأعضاء العاديين
@@ -1211,6 +1344,13 @@ def main():
   if job_queue:
     job_queue.run_repeating(check_scheduled_chats, interval=60, first=10)
     job_queue.run_repeating(maintenance_tick, interval=60, first=15)
+    job_queue.run_repeating(check_prayer_alerts, interval=30, first=20)
+    if ZIKR_INTERVAL_MINUTES > 0:
+      job_queue.run_repeating(
+          send_periodic_zikr,
+          interval=ZIKR_INTERVAL_MINUTES * 60,
+          first=ZIKR_INTERVAL_MINUTES * 60,
+      )
 
   app.add_handler(CommandHandler("start", cmd_start))
   app.add_handler(CommandHandler("panel", cmd_panel))
